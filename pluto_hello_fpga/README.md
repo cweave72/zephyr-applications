@@ -1,23 +1,61 @@
 # pluto_hello_fpga
 
-Zephyr application for the `pluto_cpu1` board. It reads the PL registers of
-the Pluto stock bitstream with the `fpga_reg` library. Linux reads the same
-registers with the Linux `fpga_reg` tool.
+Zephyr application for the `pluto_cpu1` board with the custom PL design. It
+maps the PL peripherals with the `fpga_reg` library, connects the PL
+interrupt controller (`WbIrqCtrl`) to the GIC, and tests the interrupt path
+with a WbReg32 interrupt.
 
-The application only reads. Linux owns these ADI cores.
+## PL peripherals
 
-| Core                          | Base         | Version register |
-| ----------------------------- | ------------ | ---------------- |
-| `cf-ad9361-lpc` (RX)          | `0x79020000` | `0x000a0300`     |
-| `cf-ad9361-dds-core-lpc` (TX) | `0x79024000` | `0x00090262`     |
-| `axi-dmac` (RX DMA)           | `0x7C400000` | `0x00040563`     |
+`FPGA_PERIPH_TABLE` in `src/fpga.h` has one `X(name, base_addr, size)` entry
+for each PL peripheral. Each entry gives one `fpga_reg_t` object
+`fpga_<name>`. To add a peripheral, add one entry to the table.
 
-The application does these steps:
+| Object         | HDL module | Base         | Size      |
+| -------------- | ---------- | ------------ | --------- |
+| `fpga_irqctrl` | WbIrqCtrl  | `0x40000000` | `0x10000` |
+| `fpga_regfile` | WbRegFile  | `0x40010000` | `0x10000` |
+| `fpga_ad9361`  | AD9361     | `0x40020000` | `0x10000` |
 
-1. It reads the version register of each core and compares it with the
-   expected value.
-2. Every 2 seconds, it reads the scratch registers (`+0x8`) of the RX and TX
-   cores. It writes a log line when a value changes.
+## Interrupts
+
+WbIrqCtrl drives `IRQ_F2P[0]`. The PS7 setting `PCW_IRQ_F2P_MODE` is
+`REVERSE`, with 1 `IRQ_F2P` input. Thus the GIC ID is 91 (see the header of
+`src/fpga.c`). If the number of `IRQ_F2P` inputs changes, the GIC ID changes.
+
+The Linux device tree must not use GIC ID 91.
+
+## Start sequence
+
+1. `fpga_init()` maps all table entries.
+2. `fpga_irq_init()` disables all PL IRQs, connects `WbIrqCtrl_ISR()` to
+   GIC ID 91 (level trigger), and enables GIC ID 91.
+3. `main()` clears the WbReg32 `ICREG` and `CCREG` registers and enables
+   WbReg32 IRQ 1 (`ICREG` bit 1).
+4. `main()` registers `test_handler()` for WbIrqCtrl IRQ 1 and enables
+   WbIrqCtrl IRQ 1.
+
+## IRQ test
+
+The WbReg32 `Irq_o` output is WbIrqCtrl IRQ 1. Every 5 seconds, `main()`
+writes 1 to `CCREG` bit 1 (maskselect write `0x00000003`). A software write
+of 1 sets an enabled `CCREG` bit. `Irq_o` then goes high, and WbIrqCtrl
+sets IRQ 1 pending.
+
+`WbIrqCtrl_ISR()` calls `test_handler()`. The handler reads `CCREG`, writes
+a log message, and clears `CCREG`. The handler must clear `CCREG` before it
+returns: WbIrqCtrl clears pending at the acknowledge only if its input is
+low.
+
+| Register          | Address      | Value during the test |
+| ----------------- | ------------ | --------------------- |
+| WbIrqCtrl IRQMASK | `0x40000000` | `0x00000002`          |
+| WbReg32 ICREG     | `0x40010004` | `0x00000002`          |
+| WbReg32 CCREG     | `0x40010008` | `0x00000000`          |
+
+To force an IRQ from Linux, write `fpga_reg 0x40010008 0x3`. Zephyr writes
+one more `CCREG` log line. A read of `CCREG` after the write gives
+`0x00000000`.
 
 ## Build and run
 
@@ -26,33 +64,56 @@ make BOARD=pluto_cpu1 PRISTINE=y build
 make deploy
 ```
 
+Load the custom PL bitstream before `make deploy`. An access to a PL address
+without the bitstream causes an external abort on CPU1.
+
 See `common/boards/adi/pluto_cpu1/README.md` for the Linux prerequisites.
+
+## Load the bitstream with the stock device tree
+
+The stock Linux device tree has drivers for the ADI PL cores. After a load
+of the custom bitstream, these addresses have no AXI slave, and the
+`axi-iic` driver uses GIC ID 91. Do these steps on the Pluto before
+`make deploy`:
+
+1. Convert the bitstream on the host:
+   `bit2bin.py pluto_demo_top.bit pluto_demo.bit.bin`
+   (`meta-pluto-platform/recipes-bsp/pluto-bitstream/files`).
+2. Copy `pluto_demo.bit.bin` to `/lib/firmware` on the Pluto.
+3. Stop CPU1 and remove the ADI PL drivers:
+
+   ```
+   echo stop > /sys/class/remoteproc/remoteproc0/state
+   cd /sys/bus/platform/drivers
+   echo 79024000.cf-ad9361-dds-core-lpc > cf_axi_dds/unbind
+   echo 79020000.cf-ad9361-lpc          > cf_axi_adc/unbind
+   echo spi0.0                          > /sys/bus/spi/drivers/ad9361/unbind
+   echo 7c400000.dma-controller         > dma-axi-dmac/unbind
+   echo 7c420000.dma-controller         > dma-axi-dmac/unbind
+   echo 41600000.i2c                    > xiic-i2c/unbind
+   ```
+
+4. Load the bitstream:
+
+   ```
+   echo pluto_demo.bit.bin > /sys/class/fpga_manager/fpga0/firmware
+   cat /sys/class/fpga_manager/fpga0/state
+   ```
+
+   The state is `operating`.
+
+To use the stock bitstream again, reboot the Pluto.
 
 ## Expected output
 
 ```
-[cpu1] pluto_hello_fpga: PL registers from CPU1
-[cpu1] RX (cf-ad9361-lpc)           base 0x79020000 version 0x000a0300 OK
-[cpu1] RX (cf-ad9361-lpc)           scratch 0x00000000
-[cpu1] TX (cf-ad9361-dds-core-lpc)  base 0x79024000 version 0x00090262 OK
-[cpu1] TX (cf-ad9361-dds-core-lpc)  scratch 0x00000000
-[cpu1] RX DMA (axi-dmac)            base 0x7c400000 version 0x00040563 OK
-[cpu1] Version check: PASSED
-[cpu1] Watching the scratch registers (+0x8) every 2 s.
+[cpu1] pluto_hello_fpga: custom PL design on CPU1
+[cpu1] [00:00:00.000,000] <inf> fpga: WbIrqCtrl connected to GIC IRQ 91.
+[cpu1] [00:00:00.000,000] <inf> pluto_hello_fpga: PL init done.
+[cpu1] [00:00:05.000,000] <inf> pluto_hello_fpga: CCREG = 0x00000002
+[cpu1] [00:00:05.000,000] <inf> pluto_hello_fpga: Hello.
+[cpu1] [00:00:10.000,000] <inf> pluto_hello_fpga: CCREG = 0x00000002
+[cpu1] [00:00:10.000,000] <inf> pluto_hello_fpga: Hello.
 ```
 
-## Linux to Zephyr test
-
-Write a scratch register on Linux:
-
-```
-fpga_reg 0x79020008 0x5a5a1234
-```
-
-Zephyr writes this line in 2 seconds or less:
-
-```
-[cpu1] [00:00:12.001,000] <inf> pluto_hello_fpga: RX (cf-ad9361-lpc) scratch 0x00000000 -> 0x5a5a1234
-```
-
-Set the register back to 0 after the test: `fpga_reg 0x79020008 0`.
+The `CCREG` line comes from the handler in interrupt context.
