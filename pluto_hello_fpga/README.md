@@ -3,7 +3,10 @@
 Zephyr application for the `pluto_cpu1` board with the custom PL design. It
 maps the PL peripherals with the `fpga_reg` library, connects the PL
 interrupt controller (`WbIrqCtrl`) to the GIC, and tests the interrupt path
-with a WbReg32 interrupt.
+with a WbReg32 interrupt. It also reads the product ID of the AD9363.
+
+The application requires the `pluto_demo` bitstream. The stock ADI bitstream
+does not have these peripherals.
 
 ## PL peripherals
 
@@ -30,10 +33,28 @@ The Linux device tree must not use GIC ID 91.
 1. `fpga_init()` maps all table entries.
 2. `fpga_irq_init()` disables all PL IRQs, connects `WbIrqCtrl_ISR()` to
    GIC ID 91 (level trigger), and enables GIC ID 91.
-3. `main()` clears the WbReg32 `ICREG` and `CCREG` registers and enables
+3. `init_rfic()` initializes the `ad9361_periph` module and resets the AD9363.
+4. `main()` clears the WbReg32 `ICREG` and `CCREG` registers and enables
    WbReg32 IRQ 1 (`ICREG` bit 1).
-4. `main()` registers `test_handler()` for WbIrqCtrl IRQ 1 and enables
+5. `main()` registers `test_handler()` for WbIrqCtrl IRQ 1 and enables
    WbIrqCtrl IRQ 1.
+
+## AD9363 product ID
+
+Every 5 seconds, `main()` calls `read_rfic_id()`. This function uses the
+`ad9361_periph` module. The PL SPI master reads AD9363 register `0x037`:
+
+| Bits  | Field      | Value                      |
+| ----- | ---------- | -------------------------- |
+| `7:3` | Product ID | `00001` (AD9361 or AD9363) |
+| `2:0` | Revision   | Silicon revision           |
+
+`init_rfic()` sets the AD9363 to its reset state one time, at the start. If
+`init_rfic()` fails, `main()` does not read the ID. If a read fails or the ID is
+incorrect, the application writes an error message and continues. A value of `0x00` or `0xff` shows that the AD9363 does not answer.
+
+The Linux `ad9361` driver must not use the AD9363 at the same time. Remove the
+driver before the bitstream load (see below).
 
 ## IRQ test
 
@@ -111,8 +132,10 @@ To use the stock bitstream again, reboot the Pluto.
 [cpu1] [00:00:00.000,000] <inf> fpga: WbIrqCtrl connected to GIC IRQ 91.
 [cpu1] [00:00:00.000,000] <inf> pluto_hello_fpga: PL init done.
 [cpu1] [00:00:05.000,000] <inf> pluto_hello_fpga: CCREG = 0x00000002
+[cpu1] [00:00:05.000,000] <inf> pluto_hello_fpga: AD9363 product ID = 0x0a (revision 2)
 [cpu1] [00:00:05.000,000] <inf> pluto_hello_fpga: Hello.
 [cpu1] [00:00:10.000,000] <inf> pluto_hello_fpga: CCREG = 0x00000002
+[cpu1] [00:00:10.000,000] <inf> pluto_hello_fpga: AD9363 product ID = 0x0a (revision 2)
 [cpu1] [00:00:10.000,000] <inf> pluto_hello_fpga: Hello.
 ```
 
