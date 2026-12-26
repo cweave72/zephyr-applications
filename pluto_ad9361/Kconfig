@@ -1,0 +1,15 @@
+config APP_RFIC_DUMP
+	bool "Print all RFIC registers after the initialization"
+	help
+	  Use the output to compare the configuration with the registers of the
+	  Linux driver.
+
+config APP_REF_CLK_HZ
+	int "Measured reference clock of the ADALM-PLUTO in Hz"
+	default 0
+	help
+	  The accuracy of the LO frequencies depends on this value. U-Boot has
+	  the value in the variable ad936x_ext_refclk. 0 selects the nominal
+	  frequency of the board devicetree.
+
+source "Kconfig.zephyr"
