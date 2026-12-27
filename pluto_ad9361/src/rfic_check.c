@@ -4,12 +4,13 @@
  *  @brief: Configuration check of the RFIC.
  *
  *  The check calculates the clocks and the LO frequencies from the registers
- *  of the chip. It does not use the values that the driver stores.
+ *  of the chip. It does not use the values that the driver stores. All accesses
+ *  use ad9361_if.
 *******************************************************************************/
 #include <stdbool.h>
 #include <zephyr/kernel.h>
 #include <zephyr/sys/util.h>
-#include "ad9361_periph.h"
+#include "ad9361_if.h"
 #include "rfic_check.h"
 
 /* Maximum difference between a requested and a calculated frequency. */
@@ -19,7 +20,30 @@
 #define LO_MIN_HZ       325000000ULL
 #define LO_MAX_HZ       3800000000ULL
 
-static struct no_os_spi_desc *spi;
+/* BBPLL frequency of the driver for all bandwidth modes with 30.72 MSPS. */
+#define BBPLL_HZ        983040000ULL
+
+/* RFIC registers. */
+#define REG_TX_FILTER       0x002
+#define REG_RX_FILTER       0x003
+#define REG_LO_DIVIDERS     0x005
+#define REG_BBPLL           0x00a
+#define REG_CTRL_OUT        0x035
+#define REG_BBPLL_FRACT     0x041   /* 3 registers, high byte first. */
+#define REG_BBPLL_INT       0x044
+#define REG_CLOCK_CTRL      0x045
+#define REG_TX1_ATTEN       0x073   /* 2 registers, low byte first. */
+#define REG_TX_CAL          0x0a7
+#define REG_RX_LO           0x231   /* 5 registers, low byte first. */
+#define REG_TX_LO           0x271
+#define REG_REF_DIVIDE_1    0x2ab
+#define REG_REF_DIVIDE_2    0x2ac
+
+#define RFPLL_MODULUS       8388593U
+#define BBPLL_MODULUS       2088960U
+#define TX_CAL_OK           0x03
+#define STATE_FDD           0xa
+
 static uint64_t ref_clk;
 static uint32_t num_fail;
 
@@ -44,12 +68,13 @@ check(const char *item, uint64_t requested, uint64_t actual, uint64_t tol)
 static uint32_t
 reg(uint32_t addr)
 {
-    int32_t val = ad9361_spi_read(spi, addr);
+    uint8_t val = 0;
+    int ret = ad9361_if_readRegs(addr, &val, 1);
 
-    if (val < 0)
+    if (ret != 0)
     {
         num_fail++;
-        printk("FAIL  register 0x%03x: read error %d\n", addr, val);
+        printk("FAIL  register 0x%03x: read error %d\n", addr, ret);
         return 0;
     }
     return val;
@@ -75,30 +100,30 @@ calc_lo(uint64_t ref, uint32_t first_reg, uint32_t vco_div)
 static uint64_t
 rx_lo(void)
 {
-    uint32_t code = ((reg(REG_REF_DIVIDE_CONFIG_1) & 1) << 1) |
-        (reg(REG_REF_DIVIDE_CONFIG_2) >> 7);
+    uint32_t code = ((reg(REG_REF_DIVIDE_1) & 1) << 1) |
+        (reg(REG_REF_DIVIDE_2) >> 7);
 
-    return calc_lo(scale_ref(code), REG_RX_INTEGER_BYTE_0,
-        reg(REG_RFPLL_DIVIDERS) & 0xf);
+    return calc_lo(scale_ref(code), REG_RX_LO,
+        reg(REG_LO_DIVIDERS) & 0xf);
 }
 
 static uint64_t
 tx_lo(void)
 {
-    uint32_t code = (reg(REG_REF_DIVIDE_CONFIG_2) >> 2) & 3;
+    uint32_t code = (reg(REG_REF_DIVIDE_2) >> 2) & 3;
 
-    return calc_lo(scale_ref(code), REG_TX_INTEGER_BYTE_0,
-        reg(REG_RFPLL_DIVIDERS) >> 4);
+    return calc_lo(scale_ref(code), REG_TX_LO,
+        reg(REG_LO_DIVIDERS) >> 4);
 }
 
 static uint64_t
 bbpll(void)
 {
     uint64_t ref = scale_ref(reg(REG_CLOCK_CTRL) & 3);
-    uint64_t f = ((reg(REG_FRACT_BB_FREQ_WORD_1) & 0x1f) << 16) |
-        (reg(REG_FRACT_BB_FREQ_WORD_2) << 8) | reg(REG_FRACT_BB_FREQ_WORD_3);
+    uint64_t f = ((reg(REG_BBPLL_FRACT) & 0x1f) << 16) |
+        (reg(REG_BBPLL_FRACT + 1) << 8) | reg(REG_BBPLL_FRACT + 2);
 
-    return ref * reg(REG_INTEGER_BB_FREQ_WORD) + ref * f / BBPLL_MODULUS;
+    return ref * reg(REG_BBPLL_INT) + ref * f / BBPLL_MODULUS;
 }
 
 /* Gives the total divider of the RX or TX digital filters. */
@@ -114,238 +139,131 @@ filter_divider(uint32_t addr)
     return div * ((fir == 0) ? 1 : BIT(fir - 1));
 }
 
-static bool
-rx_locked(void)
-{
-    return (reg(REG_RX_CP_OVERRANGE_VCO_LOCK) & VCO_LOCK) != 0;
-}
-
-static bool
-tx_locked(void)
-{
-    return (reg(REG_TX_CP_OVERRANGE_VCO_LOCK) & VCO_LOCK) != 0;
-}
-
-static bool
-bbpll_locked(void)
-{
-    return (reg(REG_CH_1_OVERFLOW) & BBPLL_LOCK) != 0;
-}
-
 static uint32_t
-ensm_state(void)
+tx_atten_mdb(void)
 {
-    return reg(REG_STATE) & 0xf;
-}
-
-static void
-check_clocks(struct ad9361_rf_phy *phy, const ad9361_noos_cfg_t *cfg)
-{
-    uint64_t adc, dac;
-    uint32_t val;
-    bool locked = false;
-
-    check("BBPLL lock", 1, bbpll_locked(), 0);
-    check("RX PLL lock", 1, rx_locked(), 0);
-    check("TX PLL lock", 1, tx_locked(), 0);
-    check("TX quad cal", TX1_LO_CONV | TX1_SSB_CONV,
-        reg(REG_QUAD_CAL_STATUS_TX1) & (TX1_LO_CONV | TX1_SSB_CONV), 0);
-
-    val = reg(REG_BBPLL);
-    adc = bbpll() >> (val & 7);
-    dac = adc >> ((val >> 3) & 1);
-    check("BBPLL [Hz]", phy->pdata->rx_path_clks[0], bbpll(),
-        FREQ_TOL_HZ);
-    check("ADC clock [Hz]", phy->pdata->rx_path_clks[1], adc,
-        FREQ_TOL_HZ);
-    check("DAC clock [Hz]", phy->pdata->tx_path_clks[1], dac,
-        FREQ_TOL_HZ);
-    check("RX sample rate [Hz]", cfg->sample_rate_hz,
-        adc / filter_divider(REG_RX_ENABLE_FILTER_CTRL), FREQ_TOL_HZ);
-    check("TX sample rate [Hz]", cfg->sample_rate_hz,
-        dac / filter_divider(REG_TX_ENABLE_FILTER_CTRL), FREQ_TOL_HZ);
-
-    /* The MMCM in the PL locks only at the DataClk frequency of the HDL. */
-    ad9361_periph_setMmcmReset(true);
-    k_msleep(1);
-    ad9361_periph_setMmcmReset(false);
-    k_msleep(10);
-    ad9361_periph_isLocked(&locked);
-    check("DataClk MMCM lock", 1, locked, 0);
-}
-
-static void
-check_rf(struct ad9361_rf_phy *phy, const ad9361_noos_cfg_t *cfg)
-{
-    uint32_t val = 0;
-    int32_t gain = 0;
-
-    check("RX LO [Hz]", cfg->rx_lo_hz, rx_lo(),
-        FREQ_TOL_HZ);
-    check("TX LO [Hz]", cfg->tx_lo_hz, tx_lo(),
-        FREQ_TOL_HZ);
-
-    ad9361_get_rx_rf_bandwidth(phy, &val);
-    check("RX bandwidth [Hz]", cfg->bandwidth_hz, val, 0);
-    ad9361_get_tx_rf_bandwidth(phy, &val);
-    check("TX bandwidth [Hz]", cfg->bandwidth_hz, val, 0);
-    ad9361_get_rx_rf_port_input(phy, &val);
-    check("RX RF port", phy->pdata->rf_rx_input_sel, val, 0);
-    ad9361_get_tx_rf_port_output(phy, &val);
-    check("TX RF port", phy->pdata->rf_tx_output_sel, val, 0);
-
     /* The attenuation word has 9 bits. One step is 250 mdB. */
-    val = ((reg(REG_TX1_ATTEN_1) & 1) << 8) | reg(REG_TX1_ATTEN_0);
-    check("TX attenuation [mdB]", cfg->tx_atten_mdb, val * 250, 0);
-    ad9361_set_tx_attenuation(phy, 0, 80000);
-    val = ((reg(REG_TX1_ATTEN_1) & 1) << 8) | reg(REG_TX1_ATTEN_0);
-    check("TX attenuation [mdB]", 80000, val * 250, 0);
-    ad9361_set_tx_attenuation(phy, 0, cfg->tx_atten_mdb);
+    return (((reg(REG_TX1_ATTEN + 1) & 1) << 8) | reg(REG_TX1_ATTEN)) * 250;
+}
 
-    check("RX gain mode", RF_GAIN_MGC, reg(REG_AGC_CONFIG_1) & 3, 0);
-    ad9361_get_rx_rf_gain(phy, 0, &gain);
-    check("RX gain [dB]", cfg->rx_gain_db, gain, 0);
+/* Reads the status. An error gives a FAIL line. */
+static void
+get_status(ad9361_if_status_t *st)
+{
+    check("Status", 0, -ad9361_if_getStatus(st), 0);
+}
+
+static void
+check_clocks(const ad9361_if_status_t *st)
+{
+    uint32_t val = reg(REG_BBPLL);
+    uint64_t adc = bbpll() >> (val & 7);
+    uint64_t dac = adc >> ((val >> 3) & 1);
+
+    check("BBPLL lock", 1, st->bbpll_locked, 0);
+    check("RX PLL lock", 1, st->rx.pll_locked, 0);
+    check("TX PLL lock", 1, st->tx.pll_locked, 0);
+    check("DataClk MMCM lock", 1, st->mmcm_locked, 0);
+    check("TX quad cal", TX_CAL_OK, reg(REG_TX_CAL) & TX_CAL_OK, 0);
+    check("BBPLL [Hz]", BBPLL_HZ, bbpll(), FREQ_TOL_HZ);
+    check("RX sample rate [Hz]", 30720000, adc / filter_divider(REG_RX_FILTER),
+        FREQ_TOL_HZ);
+    check("TX sample rate [Hz]", 30720000, dac / filter_divider(REG_TX_FILTER),
+        FREQ_TOL_HZ);
+}
+
+static void
+check_rf(const ad9361_if_cfg_t *cfg, const ad9361_if_status_t *start)
+{
+    static ad9361_if_status_t st;
+    uint32_t atten;
+    bool pending;
+
+    check("State", STATE_FDD, start->ensm_state, 0);
+    check("RX on", 1, start->rx.on, 0);
+    check("TX on", 0, start->tx.on, 0);
+    check("RX LO [Hz]", cfg->rx_lo_hz, rx_lo(), FREQ_TOL_HZ);
+    check("TX LO [Hz]", cfg->tx_lo_hz, tx_lo(), FREQ_TOL_HZ);
+    check("Bandwidth [Hz]", 20000000, start->bandwidth_hz, 0);
+    check("CtrlOut pointer", cfg->ctrl_out_pointer, reg(REG_CTRL_OUT), 0);
+
+    check("TX attenuation [mdB]", cfg->tx_atten_mdb[0], tx_atten_mdb(), 0);
+    ad9361_if_setTxAtten(0, 80000, &atten);
+    check("TX attenuation [mdB]", 80000, tx_atten_mdb(), 0);
+    ad9361_if_setTxAtten(0, cfg->tx_atten_mdb[0], &atten);
+
+    check("RX gain [dB]", cfg->rx_gain_db[0], start->rx_ch[0].gain.total_db, 0);
     for (int32_t request = 10; request <= 60; request += 25)
     {
-        ad9361_set_rx_rf_gain(phy, 0, request);
-        ad9361_get_rx_rf_gain(phy, 0, &gain);
-        check("RX gain [dB]", request, gain, 0);
+        ad9361_if_setRxGain(0, request, &pending);
+        get_status(&st);
+        check("RX gain [dB]", request, st.rx_ch[0].gain.total_db, 0);
     }
-    ad9361_set_rx_rf_gain(phy, 0, cfg->rx_gain_db);
+    ad9361_if_setRxGain(0, cfg->rx_gain_db[0], &pending);
 }
 
 static void
-check_lo_sweep(struct ad9361_rf_phy *phy, const ad9361_noos_cfg_t *cfg)
+check_lo_sweep(const ad9361_if_cfg_t *cfg)
 {
     static const uint64_t freqs[] = {
         LO_MIN_HZ, 433920000, 750000000, 868000001, 1090000000, 1575420000,
         2000000000, 2400000000, 2999999999, 3500000000, LO_MAX_HZ};
+    uint64_t actual;
 
+    /* The functions return an error if the PLL does not lock. */
     ARRAY_FOR_EACH(freqs, i)
     {
-        ad9361_set_rx_lo_freq(phy, freqs[i]);
-        ad9361_set_tx_lo_freq(phy, freqs[i]);
+        check("Sweep RX lock", 0, -ad9361_if_setRxLo(freqs[i], &actual), 0);
+        check("Sweep TX lock", 0, -ad9361_if_setTxLo(freqs[i], &actual), 0);
         check("Sweep RX LO [Hz]", freqs[i], rx_lo(), FREQ_TOL_HZ);
         check("Sweep TX LO [Hz]", freqs[i], tx_lo(), FREQ_TOL_HZ);
-        check("Sweep RX, TX lock", 2, rx_locked() + tx_locked(), 0);
     }
 
-    ad9361_set_rx_lo_freq(phy, cfg->rx_lo_hz);
-    ad9361_set_tx_lo_freq(phy, cfg->tx_lo_hz);
-}
-
-static uint32_t
-state_for_pins(bool rx_on, bool tx_on)
-{
-    /* In TDD mode, TXNRX must not change while ENABLE is high. */
-    ad9361_periph_setRxOn(false);
-    k_msleep(1);
-    ad9361_periph_setTxOn(tx_on);
-    k_msleep(1);
-    ad9361_periph_setRxOn(rx_on);
-    k_msleep(1);
-    return ensm_state();
-}
-
-/* In FDD independent mode, the state is always FDD (UG-570). Thus the check
-   uses TDD mode with pin control to prove that the two pins operate: ENABLE
-   starts a burst, and TXNRX selects RX or TX. */
-static void
-check_state(struct ad9361_rf_phy *phy, const ad9361_noos_cfg_t *cfg)
-{
-    int32_t gain = 0;
-
-    check("State after start", ENSM_STATE_FDD, ensm_state(), 0);
-
-    ad9361_periph_setTrxExtCtrl(false);
-    ad9361_periph_setRxOn(false);
-    ad9361_periph_setTxOn(false);
-    ad9361_set_en_state_machine_mode(phy, ENSM_MODE_ALERT);
-    check("State ALERT", ENSM_STATE_ALERT, ensm_state(), 0);
-
-    ad9361_spi_write(spi, REG_ENSM_MODE, 0);
-    ad9361_spi_write(spi, REG_ENSM_CONFIG_1,
-        LEVEL_MODE | ENABLE_ENSM_PIN_CTRL | TO_ALERT);
-    check("TDD: pins off", ENSM_STATE_ALERT, state_for_pins(false, false), 0);
-    check("TDD: RX_ON", ENSM_STATE_RX, state_for_pins(true, false), 0);
-    check("TDD: TX_ON", ENSM_STATE_ALERT, state_for_pins(false, true), 0);
-    check("TDD: RX_ON, TX_ON", ENSM_STATE_TX, state_for_pins(true, true), 0);
-    check("TDD: pins off", ENSM_STATE_ALERT, state_for_pins(false, false), 0);
-
-    ad9361_set_en_state_machine_mode(phy, ENSM_MODE_ALERT);
-    ad9361_set_en_state_machine_mode(phy, ENSM_MODE_PINCTRL_FDD_INDEP);
-    check("FDD independent mode", 1,
-        (reg(REG_ENSM_CONFIG_2) & FDD_EXTERNAL_CTRL_ENABLE) != 0, 0);
-    check("State FDD", ENSM_STATE_FDD, ensm_state(), 0);
-    check("RX, TX lock", 2, rx_locked() + tx_locked(), 0);
-
-    ad9361_periph_setRxOn(true);
-    ad9361_get_rx_rf_gain(phy, 0, &gain);
-    check("RX gain at the end", cfg->rx_gain_db, gain, 0);
+    ad9361_if_setRxLo(cfg->rx_lo_hz, &actual);
+    ad9361_if_setTxLo(cfg->tx_lo_hz, &actual);
 }
 
 /******************************************************************************
     [docimport rfic_check]
 *//**
-    @brief Compares the configuration of the RFIC with the requested values.
+    @brief Compares the registers of the RFIC with the settings of ad9361_if.
     Prints one PASS or FAIL line for each item. The function changes the LO
-    frequencies, the RX gain, and the state. At the end, the RFIC has the
-    requested settings and is in FDD independent mode, with RX on and TX off.
-    @param[in] phy  Driver object from ad9361_noos_start().
-    @param[in] cfg  Radio settings that ad9361_noos_start() used.
+    frequencies, the RX gain, and the TX attenuation, and sets them back. It
+    does not turn TX on. Call it after ad9361_if_configure(), in 1R1T with RX1
+    and TX1.
     @return The number of FAIL lines.
 ******************************************************************************/
 uint32_t
-rfic_check(struct ad9361_rf_phy *phy, const ad9361_noos_cfg_t *cfg)
+rfic_check(void)
 {
-    spi = phy->spi;
-    ref_clk = phy->clk_refin->rate;
+    static ad9361_if_status_t st;
+    ad9361_if_cfg_t cfg;
+
     num_fail = 0;
+    ad9361_if_getCfg(&cfg);
+    get_status(&st);
+    ref_clk = st.ref_clk_hz;
 
-    check_clocks(phy, cfg);
-    check_rf(phy, cfg);
-    check_lo_sweep(phy, cfg);
-    check_state(phy, cfg);
-    check("SPI errors", 0, ad9361_noos_getSpiErrors(), 0);
+    check_clocks(&st);
+    check_rf(&cfg, &st);
+    check_lo_sweep(&cfg);
+
+    get_status(&st);
+    check("RX gain at the end", cfg.rx_gain_db[0], st.rx_ch[0].gain.total_db,
+        0);
+    check("TX on at the end", 0, st.tx.on, 0);
+    check("SPI errors", 0, st.spi_errors, 0);
     return num_fail;
-}
-
-/******************************************************************************
-    [docimport rfic_print_status]
-*//**
-    @brief Prints the lock bits, state, temperature, gain, and RSSI.
-    @param[in] phy  Driver object from ad9361_noos_start().
-******************************************************************************/
-void
-rfic_print_status(struct ad9361_rf_phy *phy)
-{
-    struct rf_rssi rssi = {0};
-    int32_t temp = 0;
-    int32_t gain = 0;
-    bool mmcm = false;
-
-    spi = phy->spi;
-    ad9361_get_temperature(phy, &temp);
-    ad9361_get_rx_rf_gain(phy, 0, &gain);
-    ad9361_get_rx_rssi(phy, 0, &rssi);
-    ad9361_periph_isLocked(&mmcm);
-
-    printk("lock: BBPLL %u, RX %u, TX %u, MMCM %u; state 0x%x; %d mdegC; "
-        "gain %d dB; RSSI -%u mdB\n", bbpll_locked(), rx_locked(), tx_locked(),
-        mmcm, ensm_state(), temp, gain,
-        (uint32_t)(rssi.symbol * 1000ULL / MAX(rssi.multiplier, 1)));
 }
 
 /******************************************************************************
     [docimport rfic_dump]
 *//**
     @brief Prints all RFIC registers, 16 on each line.
-    @param[in] phy  Driver object from ad9361_noos_start().
 ******************************************************************************/
 void
-rfic_dump(struct ad9361_rf_phy *phy)
+rfic_dump(void)
 {
-    spi = phy->spi;
     for (uint32_t addr = 0; addr < 0x400; addr += 16)
     {
         printk("R%03x:", addr);

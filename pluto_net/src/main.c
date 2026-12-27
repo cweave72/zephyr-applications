@@ -3,7 +3,7 @@
  *
  *  @brief: pluto_net: Zephyr on CPU1 with the AMP pipe to Linux.
  *
- *  - Runs a TCP RPC server on 192.168.3.2, port 5201 (prj.conf).
+ *  - Runs a TCP RPC server on 192.168.3.2, port 3001 (boards/pluto_cpu1.conf).
  *  - Sends back all bytes that Linux writes to /dev/amp_pipe0.
 *******************************************************************************/
 #include <zephyr/kernel.h>
