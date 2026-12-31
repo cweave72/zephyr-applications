@@ -92,6 +92,49 @@ Each report then has a second line:
 no ISR. The DMA and CPU0 use the same memory, so their accesses are part of the
 result.
 
+## Pipe test
+
+This test measures the full path: PL, DMA, CPU1, AMP pipe, Linux program. The
+application writes each packet from the DMA buffer to the pipe with
+`amp_pipe_write()`. This is the only copy on CPU1. The Linux program `pipe_check`
+reads `/dev/amp_pipe0` and checks the data.
+
+```
+west build -p always -b pluto_cpu1 pluto_dma -- -DEXTRA_CONF_FILE=pipe.conf
+make -C pluto_dma/linux CROSS_COMPILE=<prefix> SYSROOT=<sysroot>
+```
+
+`CROSS_COMPILE` is the prefix of an Arm hard-float Linux compiler. Copy
+`pipe_check` to `/tmp` on the Pluto, then start it:
+
+```
+/tmp/pipe_check -c -t 30
+```
+
+| Option | Function                                               |
+| ------ | ------------------------------------------------------ |
+| `-c`   | Check each word. Without it, only read the data.       |
+| `-t`   | Time of the test in seconds. The default is 10.        |
+| `-i`   | Time between two reports in seconds. The default is 5. |
+
+The application checks the length, the status words, and the packet counter.
+`pipe_check -c` checks the data and prints the number of packets for each length.
+
+While no program reads the pipe, the application prints `WAIT` and keeps the
+packet length. The PL stream stops, and no data is lost.
+
+Results on the Pluto, with `pipe_check -c` and no errors:
+
+| Words | Data rate | Time for each packet | Time for each pipe write |
+| ----- | --------- | -------------------- | ------------------------ |
+| 64    | 42 MB/s   | 6.0 us               | 3.9 us                   |
+| 256   | 107 MB/s  | 9.6 us               | 7.5 us                   |
+| 1024  | 171 MB/s  | 23.9 us              | 21.8 us                  |
+| 2048  | 190 MB/s  | 43.0 us              | 40.9 us                  |
+| 4080  | 201 MB/s  | 81.1 us              | 79.0 us                  |
+
+The CPU1 load is 100% in each row: CPU1 sets the data rate.
+
 ## ILA trigger
 
 The application sends a pulse on WbReg32 `BitOut(1)` (CTRL bit 1) when it finds a

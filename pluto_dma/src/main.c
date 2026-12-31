@@ -18,6 +18,9 @@
 #include "WbIrqCtrl.h"
 #include "AxiDmaSg.h"
 #include "AxiDmaSg_rx.h"
+#ifdef CONFIG_APP_PIPE
+#include "amp_pipe.h"
+#endif
 
 LOG_MODULE_REGISTER(pluto_dma, LOG_LEVEL_INF);
 
@@ -55,6 +58,11 @@ typedef struct stats_t
 #ifdef CONFIG_APP_COPY
     uint64_t copy_cycles;   /* Time of the copies in hardware cycles. */
 #endif
+#ifdef CONFIG_APP_PIPE
+    uint64_t pipe_cycles;   /* Time of the pipe writes in hardware cycles. */
+    uint32_t pipe_errs;     /* Packets that the pipe did not accept. */
+    int bad_pipe;           /* First result of a failed write. */
+#endif
     /* First error of each type. */
     uint32_t bad_len;
     uint32_t bad_idx;
@@ -75,6 +83,11 @@ static bool len_settled;        /* A packet with the length len_new came. */
 static uint32_t copy_buf[MAX_PKT_WORDS] __aligned(64);
 #endif
 
+#ifdef CONFIG_APP_PIPE
+/* The RX thread is in amp_pipe_write(). */
+static atomic_t pipe_busy;
+#endif
+
 /******************************************************************************
     pulse_trigger
 *//**
@@ -87,6 +100,7 @@ pulse_trigger(void)
     (void)fpga_reg_writebit(&fpga_regfile, REG_CTRL, CTRL_TRIGGER, 0);
 }
 
+#ifndef CONFIG_APP_PIPE
 /******************************************************************************
     check_data
 *//**
@@ -109,6 +123,7 @@ check_data(const uint32_t *words, uint32_t num)
     }
     return i;
 }
+#endif
 
 /******************************************************************************
     check_status
@@ -197,7 +212,17 @@ rx_packet(void *ctx, uint8_t *data, uint32_t len, uint32_t *user)
     words = copy_buf;
 #endif
 
+#ifdef CONFIG_APP_PIPE
+    /* Linux checks the data. The write waits while the ring is full. */
+    uint32_t start = k_cycle_get_32();
+    atomic_set(&pipe_busy, 1);
+    ssize_t sent = amp_pipe_write(data, len, K_FOREVER);
+    atomic_set(&pipe_busy, 0);
+    uint32_t cycles = k_cycle_get_32() - start;
+    idx = num;
+#else
     idx = check_data(words, num);
+#endif
     sts_idx = check_status(user);
 
     k_mutex_lock(&mut, K_FOREVER);
@@ -217,6 +242,13 @@ rx_packet(void *ctx, uint8_t *data, uint32_t len, uint32_t *user)
     stats.bytes += len;
 #ifdef CONFIG_APP_COPY
     stats.copy_cycles += cycles;
+#endif
+#ifdef CONFIG_APP_PIPE
+    stats.pipe_cycles += cycles;
+    if ((sent != (ssize_t)len) && (stats.pipe_errs++ == 0))
+    {
+        stats.bad_pipe = (int)sent;
+    }
 #endif
 
     if (!len_ok && (stats.len_errs++ == 0))
@@ -287,14 +319,42 @@ set_pkt_words(uint32_t words)
     return ret;
 }
 
+#ifdef CONFIG_APP_PIPE
+/******************************************************************************
+    cpu_load
+*//**
+    @brief Calculates the CPU1 load since the last call.
+    @return Load in percent.
+******************************************************************************/
+static uint32_t
+cpu_load(void)
+{
+    static uint64_t last_idle, last_total;
+    k_thread_runtime_stats_t rt;
+    uint64_t idle, total;
+
+    if (k_thread_runtime_stats_all_get(&rt) != 0)
+    {
+        return 0;
+    }
+    idle = rt.idle_cycles - last_idle;
+    total = rt.execution_cycles - last_total;
+    last_idle = rt.idle_cycles;
+    last_total = rt.execution_cycles;
+
+    return (total == 0) ? 0 : (uint32_t)(100U - (idle * 100U) / total);
+}
+#endif
+
 /******************************************************************************
     report
 *//**
     @brief Prints the results since the last report, and clears them. Sends a
     trigger pulse if no packet came, or no packet with the new length.
     @param[in] elapsed_ms  Time since the last report.
+    @return true if the sweep can select the next length.
 ******************************************************************************/
-static void
+static bool
 report(uint32_t elapsed_ms)
 {
     stats_t s;
@@ -310,6 +370,18 @@ report(uint32_t elapsed_ms)
 
     pass = settled && (s.packets > 0) && (s.len_errs == 0) &&
            (s.data_errs == 0) && (s.sts_errs == 0) && (s.seq_errs == 0);
+
+#ifdef CONFIG_APP_PIPE
+    uint32_t load = cpu_load();
+
+    if ((s.packets == 0) && (atomic_get(&pipe_busy) != 0))
+    {
+        printk("WAIT  %4u words: the pipe is full. Start pipe_check on Linux.\n",
+            words);
+        return false;
+    }
+    pass = pass && (s.pipe_errs == 0);
+#endif
 
     /* rx_packet() cannot find these failures. */
     if ((s.packets == 0) || !settled)
@@ -330,6 +402,19 @@ report(uint32_t elapsed_ms)
             (uint32_t)(s.bytes * sys_clock_hw_cycles_per_sec() /
                 s.copy_cycles / 1000U),
             (uint32_t)(k_cyc_to_ns_floor64(s.copy_cycles) / s.packets));
+    }
+#endif
+
+#ifdef CONFIG_APP_PIPE
+    if (s.packets != 0)
+    {
+        printk("      Pipe: %u ns for each write, CPU1 load %u%%\n",
+            (uint32_t)(k_cyc_to_ns_floor64(s.pipe_cycles) / s.packets), load);
+    }
+    if (s.pipe_errs != 0)
+    {
+        printk("      Pipe errors: %u, first result %d\n", s.pipe_errs,
+            s.bad_pipe);
     }
 #endif
 
@@ -356,6 +441,10 @@ report(uint32_t elapsed_ms)
         printk("      First status error: app word %u = 0x%08x\n",
             s.bad_sts_idx, s.bad_sts);
     }
+
+    /* A pipe that waits keeps packets with the old length. Do not change the
+       length again before these packets are gone. */
+    return settled || !IS_ENABLED(CONFIG_APP_PIPE);
 }
 
 static WbIrqCtrl_entry_t dma_rx_entry = {
@@ -441,9 +530,7 @@ main(void)
     while (1)
     {
         k_sleep(K_SECONDS(CONFIG_APP_REPORT_SECONDS));
-        report((uint32_t)k_uptime_delta(&t_last));
-
-        if (do_sweep)
+        if (report((uint32_t)k_uptime_delta(&t_last)) && do_sweep)
         {
             step = (step + 1) % ARRAY_SIZE(sweep);
             (void)set_pkt_words(sweep[step]);

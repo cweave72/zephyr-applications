@@ -22,4 +22,16 @@ config APP_COPY
 	  buffer with memcpy(), then checks the copy. Each report shows the data
 	  rate of the memcpy() calls. Interrupts are off during each copy.
 
+config APP_PIPE
+	bool "Send each packet to Linux through the AMP pipe"
+	depends on AMP_PIPE && !APP_COPY
+	select THREAD_RUNTIME_STATS
+	select SCHED_THREAD_USAGE
+	select SCHED_THREAD_USAGE_ALL
+	help
+	  The application writes each packet from the DMA buffer to the AMP pipe
+	  and does not check the data. The Linux program linux/pipe_check reads
+	  and checks it. Each report shows the time of the writes and the CPU1
+	  load. The test waits while no Linux program reads the pipe.
+
 source "Kconfig.zephyr"
