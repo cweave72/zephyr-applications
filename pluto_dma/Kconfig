@@ -1,0 +1,17 @@
+config APP_PKT_WORDS
+	int "Packet length in 32-bit words"
+	range 0 4080
+	default 0
+	help
+	  The application writes this value to the PKTLEN register of the PL.
+	  0 selects the sweep: the application uses each length of the table in
+	  src/main.c in sequence.
+
+config APP_REPORT_SECONDS
+	int "Time between two reports in seconds"
+	range 1 60
+	default 5
+	help
+	  In the sweep, the application also changes the length at this interval.
+
+source "Kconfig.zephyr"
