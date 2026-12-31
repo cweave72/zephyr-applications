@@ -14,4 +14,12 @@ config APP_REPORT_SECONDS
 	help
 	  In the sweep, the application also changes the length at this interval.
 
+config APP_COPY
+	bool "Copy each packet to cached memory and measure the time"
+	depends on FASTMEMCPY
+	help
+	  The application copies each packet from the DMA buffer to a cached
+	  buffer with memcpy(), then checks the copy. Each report shows the data
+	  rate of the memcpy() calls. Interrupts are off during each copy.
+
 source "Kconfig.zephyr"

@@ -52,6 +52,9 @@ typedef struct stats_t
     uint32_t data_errs;     /* Packets with an incorrect data word. */
     uint32_t sts_errs;      /* Packets with an incorrect status word. */
     uint32_t seq_errs;      /* Jumps of the PL packet counter. */
+#ifdef CONFIG_APP_COPY
+    uint64_t copy_cycles;   /* Time of the copies in hardware cycles. */
+#endif
     /* First error of each type. */
     uint32_t bad_len;
     uint32_t bad_idx;
@@ -66,6 +69,11 @@ static stats_t stats;
 static uint32_t len_new;        /* Value in the PKTLEN register. */
 static uint32_t len_old;        /* Value before the last write. */
 static bool len_settled;        /* A packet with the length len_new came. */
+
+#ifdef CONFIG_APP_COPY
+/* Copy of one packet in cached memory. Only the RX thread uses it. */
+static uint32_t copy_buf[MAX_PKT_WORDS] __aligned(64);
+#endif
 
 /******************************************************************************
     pulse_trigger
@@ -128,6 +136,32 @@ check_status(const uint32_t *sts)
     return i;
 }
 
+#ifdef CONFIG_APP_COPY
+/******************************************************************************
+    copy_packet
+*//**
+    @brief Copies a packet to copy_buf and measures the time. Interrupts are
+    off during the copy, so the time contains no ISR.
+    @param[in] data  Packet in the DMA buffer.
+    @param[in] len  Number of bytes. Not more than one DMA buffer.
+    @return Time of the copy in hardware cycles.
+******************************************************************************/
+static uint32_t
+copy_packet(const uint8_t *data, uint32_t len)
+{
+    unsigned int key;
+    uint32_t start, cycles;
+
+    key = irq_lock();
+    start = k_cycle_get_32();
+    memcpy(copy_buf, data, len);
+    cycles = k_cycle_get_32() - start;
+    irq_unlock(key);
+
+    return cycles;
+}
+#endif
+
 /******************************************************************************
     rx_packet
 *//**
@@ -158,6 +192,11 @@ rx_packet(void *ctx, uint8_t *data, uint32_t len, uint32_t *user)
         return;
     }
 
+#ifdef CONFIG_APP_COPY
+    uint32_t cycles = copy_packet(data, len);
+    words = copy_buf;
+#endif
+
     idx = check_data(words, num);
     sts_idx = check_status(user);
 
@@ -176,6 +215,9 @@ rx_packet(void *ctx, uint8_t *data, uint32_t len, uint32_t *user)
 
     stats.packets++;
     stats.bytes += len;
+#ifdef CONFIG_APP_COPY
+    stats.copy_cycles += cycles;
+#endif
 
     if (!len_ok && (stats.len_errs++ == 0))
     {
@@ -280,6 +322,16 @@ report(uint32_t elapsed_ms)
         pass ? "PASS" : "FAIL", words, s.packets,
         (uint32_t)(s.bytes / MAX(elapsed_ms, 1U)),
         s.len_errs, s.data_errs, s.sts_errs, s.seq_errs);
+
+#ifdef CONFIG_APP_COPY
+    if (s.copy_cycles != 0)
+    {
+        printk("      Copy: %u KB/s, %u ns for each packet\n",
+            (uint32_t)(s.bytes * sys_clock_hw_cycles_per_sec() /
+                s.copy_cycles / 1000U),
+            (uint32_t)(k_cyc_to_ns_floor64(s.copy_cycles) / s.packets));
+    }
+#endif
 
     if (s.packets == 0)
     {

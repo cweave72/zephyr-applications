@@ -66,6 +66,32 @@ application accepts the old length until the first packet with the new length.
 The PL stops the stream while no buffer is free. Thus the data rate shows the
 speed of the check on CPU1, not the maximum speed of the DMA.
 
+## Copy measurement
+
+`CONFIG_APP_COPY=y` measures the time to move a packet out of the non-cached DMA
+buffer. The application copies each packet to a cached buffer with `memcpy()`,
+then checks the copy. On this board, `memcpy()` is the function of the
+`FastMemcpy` module. It reads 32 bytes at a time.
+
+```
+west build -p always -b pluto_cpu1 pluto_dma -- -DCONFIG_APP_COPY=y
+```
+
+Each report then has a second line:
+
+```
+[cpu1]       Copy: <n> KB/s, <n> ns for each packet
+```
+
+| Value                   | Contents                                     |
+| ----------------------- | -------------------------------------------- |
+| `KB/s` in the PASS line | All work: interrupt, driver, copy, and check |
+| `KB/s` in the Copy line | Only the `memcpy()` calls                    |
+
+1 KB is 1000 bytes. Interrupts are off during each copy, so the copy time contains
+no ISR. The DMA and CPU0 use the same memory, so their accesses are part of the
+result.
+
 ## ILA trigger
 
 The application sends a pulse on WbReg32 `BitOut(1)` (CTRL bit 1) when it finds a
